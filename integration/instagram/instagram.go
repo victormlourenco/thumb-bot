@@ -137,10 +137,15 @@ func GetURL(inputURL string) (InstagramResponse, error) {
 		return InstagramResponse{}, err
 	}
 
-	// 3) Fetch post via GraphQL (with retries/backoff)
-	post, err := instagramRequest(client, shortcode, cfg.Retries, cfg.Delay)
-	if err != nil {
-		return InstagramResponse{}, err
+	// 3) Fetch post from the public embed page; fall back to GraphQL, which
+	// now rejects most logged-out requests with require_login.
+	post, embedErr := embedRequest(client, shortcode)
+	if embedErr != nil {
+		var gqlErr error
+		post, gqlErr = instagramRequest(client, shortcode, cfg.Retries, cfg.Delay)
+		if gqlErr != nil {
+			return InstagramResponse{}, errors.New("embed: " + embedErr.Error() + "; graphql: " + gqlErr.Error())
+		}
 	}
 
 	// 4) Shape output
@@ -389,6 +394,11 @@ func instagramRequest(client *http.Client, shortcode string, retries int, delay 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		b, _ := io.ReadAll(resp.Body)
+		// A login wall does not clear with retries; fail fast instead of backing off.
+		if bytes.Contains(b, []byte(`"require_login":true`)) {
+			return nil, errors.New("instagram requires login: " + string(b))
+		}
 		if retries > 0 {
 			invalidateCSRFToken()
 
@@ -414,7 +424,6 @@ func instagramRequest(client *http.Client, shortcode string, retries int, delay 
 			}
 			return instagramRequest(client, shortcode, retries-1, nextDelay)
 		}
-		b, _ := io.ReadAll(resp.Body)
 		return nil, errors.New("failed instagram request after retries: " + string(b))
 	}
 
